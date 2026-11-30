@@ -18,39 +18,81 @@ pub fn pairs_within(positions: &[[f32; 3]], cutoff: f32) -> Vec<(usize, usize, f
         return Vec::new();
     }
 
-    let cell_of = |p: &[f32; 3]| p.map(|c| (c / cutoff).floor() as i64);
-
-    let mut cells = HashMap::<[i64; 3], Vec<usize>>::new();
-    for (index, position) in positions.iter().enumerate() {
-        cells.entry(cell_of(position)).or_default().push(index);
-    }
+    let as_f64 = |position: &[f32; 3]| position.map(f64::from);
+    let grid = Grid::new(positions.iter().map(as_f64), f64::from(cutoff));
 
     let mut pairs = Vec::new();
     for (i, position) in positions.iter().enumerate() {
-        let [x, y, z] = cell_of(position);
-        for cx in x - 1..=x + 1 {
-            for cy in y - 1..=y + 1 {
-                for cz in z - 1..=z + 1 {
-                    let Some(others) = cells.get(&[cx, cy, cz]) else {
-                        continue;
-                    };
-                    for &j in others.iter().filter(|&&j| j > i) {
-                        let other = positions[j];
-                        let distance = ((position[0] - other[0]).powi(2)
-                            + (position[1] - other[1]).powi(2)
-                            + (position[2] - other[2]).powi(2))
-                        .sqrt();
-                        if distance <= cutoff {
-                            pairs.push((i, j, distance));
-                        }
-                    }
-                }
+        for j in grid.near(as_f64(position), f64::from(cutoff)) {
+            if j <= i {
+                continue;
+            }
+            let other = positions[j];
+            let distance = ((position[0] - other[0]).powi(2)
+                + (position[1] - other[1]).powi(2)
+                + (position[2] - other[2]).powi(2))
+            .sqrt();
+            if distance <= cutoff {
+                pairs.push((i, j, distance));
             }
         }
     }
 
     pairs.sort_unstable_by_key(|&(i, j, _)| (i, j));
     pairs
+}
+
+/// The matrix taking a fractional vector of `cell` to its Cartesian one (Å), as
+/// [`Cell::cartesian`] does. `None` for a cell without volume.
+pub(crate) fn lattice(cell: &Cell) -> Option<Matrix3<f64>> {
+    let axis = |fractional: [f64; 3]| cell.cartesian(Vector3::from(fractional)).cast::<f64>();
+    let lattice = Matrix3::from_cols(
+        axis([1.0, 0.0, 0.0])?,
+        axis([0.0, 1.0, 0.0])?,
+        axis([0.0, 0.0, 1.0])?,
+    );
+    (lattice.determinant().abs() > f64::EPSILON).then_some(lattice)
+}
+
+/// Positions sorted into cubic cells of one edge, to find those near a point without comparing
+/// it with all of them.
+pub(crate) struct Grid {
+    /// The edge (Å) of a cell.
+    edge: f64,
+    /// The positions in each cell, by their indices.
+    cells: HashMap<[i64; 3], Vec<usize>>,
+}
+
+impl Grid {
+    /// The positions `positions` (Å) sorted into cells of `edge` (Å).
+    pub(crate) fn new(positions: impl IntoIterator<Item = [f64; 3]>, edge: f64) -> Self {
+        let mut cells = HashMap::<[i64; 3], Vec<usize>>::new();
+        for (index, position) in positions.into_iter().enumerate() {
+            cells
+                .entry(Self::cell_of(position, edge))
+                .or_default()
+                .push(index);
+        }
+        Self { edge, cells }
+    }
+
+    /// The cell of `position`.
+    fn cell_of(position: [f64; 3], edge: f64) -> [i64; 3] {
+        position.map(|coordinate| (coordinate / edge).floor() as i64)
+    }
+
+    /// The indices of the positions in the cells within `distance` (Å) of the cell of `point`:
+    /// every position at most `distance` from it, and some farther.
+    pub(crate) fn near(&self, point: [f64; 3], distance: f64) -> impl Iterator<Item = usize> + '_ {
+        let reach = (distance / self.edge).ceil().max(0.0) as i64;
+        let [x, y, z] = Self::cell_of(point, self.edge);
+        (x - reach..=x + reach)
+            .flat_map(move |cx| (y - reach..=y + reach).map(move |cy| (cx, cy)))
+            .flat_map(move |(cx, cy)| (z - reach..=z + reach).map(move |cz| [cx, cy, cz]))
+            .filter_map(|cell| self.cells.get(&cell))
+            .flatten()
+            .copied()
+    }
 }
 
 /// Every distance shorter than `cutoff` (Å) from each of the sites at `fractional` (coordinates
@@ -102,12 +144,7 @@ pub fn copies_in_reach(
     fractional: &[Point3<f64>],
     cutoff: f32,
 ) -> Option<CopiesInReach> {
-    let axis = |fractional: [f64; 3]| cell.cartesian(Vector3::from(fractional)).cast::<f64>();
-    let lattice = Matrix3::from_cols(
-        axis([1.0, 0.0, 0.0])?,
-        axis([0.0, 1.0, 0.0])?,
-        axis([0.0, 0.0, 1.0])?,
-    );
+    let lattice = lattice(cell)?;
     // How far (fractional) along each axis the cutoff reaches: the cutoff over the spacing of
     // the lattice planes across it.
     let inverse = lattice.invert()?;
@@ -239,17 +276,7 @@ mod tests {
             .collect();
         fractional.extend([Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.5, 0.5)]);
 
-        let lattice = Matrix3::from_cols(
-            cell.cartesian(Vector3::new(1.0, 0.0, 0.0))
-                .cast::<f64>()
-                .unwrap(),
-            cell.cartesian(Vector3::new(0.0, 1.0, 0.0))
-                .cast::<f64>()
-                .unwrap(),
-            cell.cartesian(Vector3::new(0.0, 0.0, 1.0))
-                .cast::<f64>()
-                .unwrap(),
-        );
+        let lattice = lattice(&cell).unwrap();
         let inverse = lattice.invert().unwrap();
 
         for cutoff in [1.0, 2.5, 4.0, 7.0] {

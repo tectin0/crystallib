@@ -33,6 +33,7 @@ pub mod oxidation;
 mod phase;
 pub mod shapes;
 pub mod type_symbol;
+pub mod voids;
 
 /// The CIF reader [`cif_phase`] reads with, so a user needs no `cif` of its own.
 #[cfg(feature = "cif")]

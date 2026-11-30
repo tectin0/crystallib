@@ -20,7 +20,9 @@ Crystal structures and the crystallographic data to work with them:
   together (`disorder`), hydrogen bonds and short contacts (`contacts`), and the bonds of a
   periodic structure (`BondRule::periodic_bonds`) (features `data` and `symmetry`);
 - the molecules, chains, layers and frameworks a periodic structure's bonds join its sites into
-  (`molecules`).
+  (`molecules`);
+- the empty holes among a structure's atoms, such as the empty tetrahedral and octahedral holes
+  of a close packing (`voids`).
 
 ```rust
 use crystallib::{Cell, SpaceGroupSymmetryOperations, IONIC_RADII};
