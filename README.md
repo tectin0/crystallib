@@ -48,7 +48,7 @@ assert_eq!(IONIC_RADII.get("Na", 1, 6), Some(1.02));
 | `symmetry` | Space group symmetry operations, settings, symbols and numbers. |
 | `data` | Element data: radii, electronegativities, oxidation states, bond valence parameters. |
 | `cif` | Reading a phase out of a CIF (`cif_phase`), with the `cif` crate. |
-| `distance-distributions` | How long bonds and distances typically are (`distances`), from the Materials Project. |
+| `distance-distributions` | How long bonds and distances typically are (`distances`), from the COD and the Materials Project. |
 | `bvparm2020` | Brown's table of bond valence parameters, for non-profit use only (see below). Implies `data`. |
 | `serde` | `Serialize` and `Deserialize` for the structure types. |
 | `get-size` | `GetSize` for `Measured` and `AdpType`. |
@@ -82,5 +82,5 @@ non-profit purposes only, see `data/bvparm2020-NOTICE.md`. crystallib compiles i
 `bvparm2020` feature.
 
 `distances/distances.bin.zlib` holds distributions of bond lengths and distances derived from the
-Materials Project's database, under CC BY 4.0; see `distances/NOTICE.md`. crystallib compiles it
-in only with the `distance-distributions` feature.
+Crystallography Open Database (CC0) and the Materials Project's database (CC BY 4.0); see
+`distances/NOTICE.md`. crystallib compiles it in only with the `distance-distributions` feature.

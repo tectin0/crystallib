@@ -1,6 +1,8 @@
-//! How long bonds and distances typically are, from the experimentally matched structures of the
-//! Materials Project (release 2025-09-25, CC BY 4.0, see `assets/distances/NOTICE.md`), to
-//! compare a structure's bonds and distances with.
+//! How long bonds and distances typically are, from the measured structures of the
+//! Crystallography Open Database (CC0) and, for the keys those give too few structures for, the
+//! Materials Project's r2SCAN relaxations of experimentally matched structures (release
+//! 2025-09-25, CC BY 4.0; see `assets/distances/NOTICE.md`), to compare a structure's bonds and
+//! distances with.
 //!
 //! A bond's distribution is that of its centre's species (element and charge, `Fe3+`), the
 //! centre's coordination number and its partner's species, with charges from
@@ -10,10 +12,11 @@
 //! atoms has the distribution of all distances between their species up to [`CUTOFF`] (see
 //! [`pair`]).
 //!
-//! The structures are DFT relaxations, about half of them with GGA (or GGA+U), half with
-//! r2SCAN. Against the same table built from the COD's measured structures (the ignored test
-//! `compare`), a key's median runs 0.015 Å longer (the median over 6,356 keys both have);
-//! cation–oxygen bonds 0.00–0.03 Å, K–O 0.05 Å.
+//! Of the Materials Project's relaxations only r2SCAN's match measured lengths: against the
+//! COD's table (the ignored test `compare`), the median over the keys both have runs 0.002 Å
+//! shorter for r2SCAN (3,343 keys), 0.022 Å longer for GGA and GGA+U (6,569), 0.017 Å shorter
+//! for PBEsol (3,289). Key by key the differences spread far wider (10 to 90 %: about −0.08 to
+//! +0.05 Å for r2SCAN), from the different structures each source holds.
 
 use std::sync::LazyLock;
 
@@ -34,10 +37,12 @@ pub const CUTOFF: f32 = 4.0;
 pub const MIN_STRUCTURES: u32 = 10;
 
 /// Where the distributions come from, as a host tells its users.
-pub const SOURCE: &str = "From the Materials Project (materialsproject.org), release 2025-09-25, \
-     under CC BY 4.0: its DFT relaxations (GGA or r2SCAN) of the 49,283 structures it matches to \
-     experimental ones, each structure weighing the same. Their bonds run about 0.01–0.03 Å \
-     longer than measured ones. A. Jain et al., APL Materials 1, 011002 (2013).";
+pub const SOURCE: &str = "From the 508,585 measured structures of the Crystallography Open \
+     Database (crystallography.net, CC0; S. Gražulis et al., Nucleic Acids Research 40, D420 \
+     (2012)) and, for bonds and atom pairs they give too few structures for, the Materials \
+     Project's r2SCAN relaxations of 21,186 structures it matches to experimental ones \
+     (materialsproject.org, release 2025-09-25, CC BY 4.0; A. Jain et al., APL Materials 1, \
+     011002 (2013)). Each structure weighs the same.";
 
 /// The coordination number of a key that stands for any.
 const ANY_COORDINATION: u8 = 0;
@@ -48,14 +53,15 @@ const DATA: &[u8] = include_bytes!("../assets/distances/distances.bin.zlib");
 
 /// The table, read on first use.
 static TABLE: LazyLock<Table> = LazyLock::new(|| {
-    let table = miniz_oxide::inflate::decompress_to_vec_zlib(DATA)
-        .map_err(|error| format!("it doesn't decompress: {error}"))
-        .and_then(|bytes| Table::parse(&bytes));
-    table.unwrap_or_else(|error| {
+    Table::from_zlib(DATA).unwrap_or_else(|error| {
         log::error!("The bundled distance distributions can't be read: {error}");
         Table::default()
     })
 });
+
+/// The number of bins of [`BOND_BIN`] up to [`CUTOFF`].
+#[cfg(test)]
+const BINS: usize = (CUTOFF / BOND_BIN) as usize;
 
 /// How distances between two kinds of atoms are distributed.
 #[derive(Debug, Clone, PartialEq)]
@@ -240,6 +246,13 @@ impl Table {
             .cloned()
     }
 
+    /// Reads the table the zlib-compressed `compressed` holds.
+    fn from_zlib(compressed: &[u8]) -> Result<Self, String> {
+        let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(compressed)
+            .map_err(|error| format!("it doesn't decompress: {error}"))?;
+        Self::parse(&bytes)
+    }
+
     /// Reads the table `bytes` hold (see [`write`] for its layout).
     fn parse(bytes: &[u8]) -> Result<Self, String> {
         let mut reader = Reader(bytes);
@@ -348,6 +361,59 @@ struct Record {
     b: String,
     structures: u32,
     weights: Vec<f64>,
+}
+
+#[cfg(test)]
+impl Record {
+    /// Its key: its kind, first key, coordination number and second key.
+    fn key(&self) -> (Kind, String, u8, String) {
+        (self.kind, self.a.clone(), self.coordination, self.b.clone())
+    }
+}
+
+/// `records` in the order [`write`] writes them: by kind, first key, coordination number and
+/// second key.
+#[cfg(test)]
+fn sort_records(records: &mut [Record]) {
+    records.sort_by(|x, y| {
+        (x.kind as u8, &x.a, x.coordination, &x.b).cmp(&(y.kind as u8, &y.a, y.coordination, &y.b))
+    });
+}
+
+#[cfg(test)]
+impl Table {
+    /// Each key's name, by its index.
+    fn names(&self) -> Vec<String> {
+        let mut names = vec![String::new(); self.indices.len()];
+        for (name, &index) in &self.indices {
+            names[usize::from(index)] = name.clone();
+        }
+        names
+    }
+
+    /// Its records as [`write`] takes them, each bin's weight in the bin of [`BOND_BIN`] its
+    /// distances start in; written, they read back as they are.
+    fn records_to_write(&self) -> Vec<Record> {
+        let names = self.names();
+        self.records
+            .iter()
+            .map(|(&(kind, a, coordination, b), distribution)| {
+                let mut weights = vec![0.0; BINS];
+                for (index, &weight) in distribution.weights.iter().enumerate() {
+                    let start = distribution.start + index as f32 * distribution.bin;
+                    weights[(start / BOND_BIN).round() as usize] = f64::from(weight);
+                }
+                Record {
+                    kind,
+                    a: names[usize::from(a)].clone(),
+                    coordination,
+                    b: names[usize::from(b)].clone(),
+                    structures: distribution.structures,
+                    weights,
+                }
+            })
+            .collect()
+    }
 }
 
 /// The table of `records` as bytes: the magic number; the count of key names, then each as its
@@ -517,9 +583,11 @@ mod tests {
 
     /// Writes the distance table to `$DISTANCES_OUT` from either the Materials Project's summary
     /// collection in `$MP_SUMMARY` (its CC BY materials matched to an experimental structure,
-    /// not deprecated) or the CIFs whose paths `$CIF_LIST` lists (at most 1000 atoms in the
-    /// cell; of a structure with partly occupied sites, only its fully occupied sites count, see
-    /// `generator::structure`). For each structure, charges are guessed and bonds found by the default
+    /// not deprecated; with `$MP_MATERIALS` and `$MP_FUNCTIONAL`, those materials' structures
+    /// relaxed with one functional from the materials collection there instead: `GGA` (with
+    /// `GGA_U`), `R2SCAN`, `PBESol`, …) or the CIFs whose paths `$CIF_LIST` lists (at most 1000
+    /// atoms in the cell; of a structure with partly occupied sites, only its fully occupied sites
+    /// count, see `generator::structure`). For each structure, charges are guessed and bonds found by the default
     /// [`BondRule`](crate::bonding::BondRule); each key's distances in a structure weigh 1 together. A bond is recorded under its
     /// centre's species, coordination number and partner's species, and again under any
     /// coordination number and under the elements; every distance up to [`CUTOFF`] under its
@@ -590,21 +658,8 @@ mod tests {
     #[test]
     #[ignore = "needs DISTANCES_A and DISTANCES_B"]
     fn compare() {
-        let read = |variable: &str| {
-            let path = std::env::var(variable).expect(variable);
-            let compressed = std::fs::read(path).unwrap();
-            Table::parse(&miniz_oxide::inflate::decompress_to_vec_zlib(&compressed).unwrap())
-                .unwrap()
-        };
-        let (a, b) = (read("DISTANCES_A"), read("DISTANCES_B"));
-        let names = |table: &Table| {
-            let mut names = vec![String::new(); table.indices.len()];
-            for (name, &index) in &table.indices {
-                names[usize::from(index)] = name.clone();
-            }
-            names
-        };
-        let a_names = names(&a);
+        let (a, b) = (read_table("DISTANCES_A"), read_table("DISTANCES_B"));
+        let a_names = a.names();
 
         let mut differences = Vec::new();
         println!(
@@ -645,6 +700,61 @@ mod tests {
         );
     }
 
+    /// Writes to `$DISTANCES_OUT` the table `$DISTANCES_A` filled with the records of
+    /// `$DISTANCES_B` whose keys it lacks, and prints how many each gave.
+    #[test]
+    #[ignore = "needs DISTANCES_A, DISTANCES_B and DISTANCES_OUT"]
+    fn fill() {
+        let out = std::env::var("DISTANCES_OUT").expect("DISTANCES_OUT");
+        let (a, b) = (read_table("DISTANCES_A"), read_table("DISTANCES_B"));
+
+        let mut records = a.records_to_write();
+        let from_a = records.len();
+        let keys: std::collections::HashSet<_> = records.iter().map(Record::key).collect();
+        records.extend(
+            b.records_to_write()
+                .into_iter()
+                .filter(|record| !keys.contains(&record.key())),
+        );
+        let from_b = records.len() - from_a;
+        sort_records(&mut records);
+
+        let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&write(&records), 10);
+        std::fs::write(&out, &compressed).unwrap();
+        println!(
+            "{from_a} records from a, {from_b} from b; {} bytes compressed",
+            compressed.len()
+        );
+    }
+
+    /// The table the file `$variable` names (as `generate` writes it).
+    fn read_table(variable: &str) -> Table {
+        let path = std::env::var(variable).expect(variable);
+        Table::from_zlib(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_table_written_from_its_records_reads_back_the_same() {
+        let table = Table::from_zlib(DATA).unwrap();
+        let mut records = table.records_to_write();
+        sort_records(&mut records);
+        let again = Table::parse(&write(&records)).unwrap();
+
+        assert_eq!(again.records.len(), table.records.len());
+        let (names, again_names) = (table.names(), again.names());
+        for (&(kind, a, coordination, b), distribution) in &table.records {
+            let (a, b) = (&names[usize::from(a)], &names[usize::from(b)]);
+            let index = |name: &String| again.indices[name];
+            let key = (kind, index(a), coordination, index(b));
+            assert_eq!(
+                again.records.get(&key),
+                Some(distribution),
+                "{a} {coordination} {b}"
+            );
+            assert_eq!(&again_names[usize::from(key.1)], a);
+        }
+    }
+
     /// The generator's reading, counting and summing.
     mod generator {
         use std::io::BufRead;
@@ -654,26 +764,88 @@ mod tests {
 
         /// The most atoms a cell may hold to be counted.
         const MAX_ATOMS: usize = 1000;
-        const BINS: usize = (CUTOFF / BOND_BIN) as usize;
 
         /// A file of structures.
         pub(super) enum Source {
             /// One gzipped JSON Lines file of the Materials Project's summary collection.
             Summary(std::path::PathBuf),
+            /// One gzipped JSON Lines file of the Materials Project's materials collection, its
+            /// structures relaxed with one functional, of the materials it keeps.
+            Materials {
+                /// The file.
+                path: std::path::PathBuf,
+                /// The functionals whose entries count (`GGA` and `GGA_U` are one).
+                functionals: Vec<String>,
+                /// The materials counted: the summary's counted ones (see [`counted`]).
+                kept: std::sync::Arc<std::collections::HashSet<String>>,
+            },
             /// One CIF.
             Cif(std::path::PathBuf),
         }
 
-        /// The files `$MP_SUMMARY` or `$CIF_LIST` name.
+        /// The gzipped JSON Lines files in `folder` and its subfolders, but their manifests.
+        fn json_lines(folder: &std::path::Path) -> Vec<std::path::PathBuf> {
+            let mut files = Vec::new();
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files.extend(json_lines(&path));
+                } else if path.to_string_lossy().ends_with(".jsonl.gz")
+                    && !path.ends_with("manifest.jsonl.gz")
+                {
+                    files.push(path);
+                }
+            }
+            files.sort();
+            files
+        }
+
+        /// The lines of the gzipped JSON Lines file `path`, each read as JSON.
+        fn records(path: &std::path::Path) -> impl Iterator<Item = serde_json::Value> + use<> {
+            let file = std::fs::File::open(path).unwrap();
+            std::io::BufReader::new(flate2::read::GzDecoder::new(file))
+                .lines()
+                .map_while(Result::ok)
+                .filter_map(|line| serde_json::from_str(&line).ok())
+        }
+
+        /// Whether the summary record `record` is counted: a CC BY material matched to an
+        /// experimental structure, not deprecated.
+        fn counted(record: &serde_json::Value) -> bool {
+            record["theoretical"] == false
+                && record["deprecated"] == false
+                && record["builder_meta"]["license"] == "BY-C"
+        }
+
+        /// The files `$MP_SUMMARY` (with `$MP_MATERIALS` and `$MP_FUNCTIONAL`, the materials
+        /// collection's structures of one functional of its counted materials instead) or
+        /// `$CIF_LIST` name.
         pub(super) fn sources() -> Vec<Source> {
             if let Ok(folder) = std::env::var("MP_SUMMARY") {
-                let mut files: Vec<_> = std::fs::read_dir(folder)
-                    .unwrap()
-                    .map(|entry| entry.unwrap().path())
-                    .filter(|path| path.to_string_lossy().ends_with(".jsonl.gz"))
+                let summary = json_lines(folder.as_ref());
+                let Ok(materials) = std::env::var("MP_MATERIALS") else {
+                    return summary.into_iter().map(Source::Summary).collect();
+                };
+                let functional = std::env::var("MP_FUNCTIONAL").expect("MP_FUNCTIONAL");
+                let functionals = match functional.as_str() {
+                    "GGA" => vec!["GGA".to_string(), "GGA_U".to_string()],
+                    other => vec![other.to_string()],
+                };
+                let kept: std::collections::HashSet<String> = summary
+                    .iter()
+                    .flat_map(|path| records(path))
+                    .filter(counted)
+                    .filter_map(|record| Some(record["material_id"].as_str()?.to_string()))
                     .collect();
-                files.sort();
-                return files.into_iter().map(Source::Summary).collect();
+                let kept = std::sync::Arc::new(kept);
+                return json_lines(materials.as_ref())
+                    .into_iter()
+                    .map(|path| Source::Materials {
+                        path,
+                        functionals: functionals.clone(),
+                        kept: kept.clone(),
+                    })
+                    .collect();
             }
             let list = std::env::var("CIF_LIST").expect("MP_SUMMARY or CIF_LIST");
             std::fs::read_to_string(list)
@@ -689,19 +861,24 @@ mod tests {
             pub(super) fn cifs(&self) -> Box<dyn Iterator<Item = Vec<u8>> + '_> {
                 match self {
                     Source::Cif(path) => Box::new(std::fs::read(path).ok().into_iter()),
-                    Source::Summary(path) => {
-                        let file = std::fs::File::open(path).unwrap();
-                        let lines = std::io::BufReader::new(flate2::read::GzDecoder::new(file))
-                            .lines()
-                            .map_while(Result::ok);
-                        Box::new(lines.filter_map(|line| {
-                            let record: serde_json::Value = serde_json::from_str(&line).ok()?;
-                            let counted = record["theoretical"] == false
-                                && record["deprecated"] == false
-                                && record["builder_meta"]["license"] == "BY-C";
-                            counted.then(|| p1_cif(&record["material_id"], &record["structure"]))?
-                        }))
-                    }
+                    Source::Summary(path) => Box::new(records(path).filter_map(|record| {
+                        counted(&record)
+                            .then(|| p1_cif(&record["material_id"], &record["structure"]))?
+                    })),
+                    Source::Materials {
+                        path,
+                        functionals,
+                        kept,
+                    } => Box::new(records(path).filter_map(move |record| {
+                        if !kept.contains(record["material_id"].as_str()?) {
+                            return None;
+                        }
+                        let entry = functionals
+                            .iter()
+                            .map(|functional| &record["entries"][functional])
+                            .find(|entry| !entry.is_null())?;
+                        p1_cif(&record["material_id"], &entry["structure"])
+                    })),
                 }
             }
         }
@@ -888,14 +1065,7 @@ mod tests {
                         },
                     )
                     .collect();
-                records.sort_by(|x, y| {
-                    (x.kind as u8, &x.a, x.coordination, &x.b).cmp(&(
-                        y.kind as u8,
-                        &y.a,
-                        y.coordination,
-                        &y.b,
-                    ))
-                });
+                sort_records(&mut records);
                 records
             }
         }

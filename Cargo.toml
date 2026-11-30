@@ -1,6 +1,6 @@
 [package]
 name = "crystallib"
-version = "0.6.5"
+version = "0.6.6"
 edition = "2024"
 description = "Crystal structures (cell, atoms, values with standard uncertainties), space group symmetry and element data (radii, electronegativities, oxidation states, bond valence parameters)"
 license = "GPL-3.0-only AND MIT AND CC-BY-4.0 AND BSD-3-Clause"
@@ -46,8 +46,8 @@ symmetry = ["dep:serde", "dep:serde_json", "dep:log", "cgmath/serde"]
 get-size = ["dep:get-size2"]
 # Reading a phase out of a CIF (cif_phase), with the `cif` crate.
 cif = ["dep:cif", "symmetry"]
-# How long bonds and distances typically are (distances): about 1 MB derived from the Materials
-# Project, CC BY 4.0, see assets/distances/NOTICE.md.
+# How long bonds and distances typically are (distances): about 1.7 MB derived from the COD (CC0)
+# and the Materials Project (CC BY 4.0), see assets/distances/NOTICE.md.
 distance-distributions = ["dep:miniz_oxide", "data", "symmetry"]
 
 [dev-dependencies]
