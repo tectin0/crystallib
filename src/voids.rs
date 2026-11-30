@@ -1,13 +1,15 @@
 //! The empty holes among a structure's atoms: the tetrahedral and octahedral holes of a close
 //! packing, the cubes among the anions of fluorite, and the like.
 //!
-//! A hole's centre is a vertex of the Voronoi (Dirichlet) partition of the corner atoms, the
+//! A hole is found at a vertex of the Voronoi (Dirichlet) partition of the corner atoms, the
 //! atoms around it: a point with four or more corners at one distance and none closer, the
 //! centre of an empty sphere among them (as ToposPro and Zeo++ find voids). Each four corners
 //! near each other that bound an empty sphere give one; spheres whose centres meet are one hole
 //! (an octahedral hole is the sphere of 15 such fours), its corners theirs together. A hole holds
-//! its centre inside the polyhedron of its corners (a flat four holds it on a face). It is
-//! empty while no other atom lies inside the polyhedron of its corners.
+//! its sphere's centre inside the polyhedron of its corners (a flat four holds it on a face). It
+//! is empty while no other atom lies inside the polyhedron of its corners. A hole is placed at
+//! the centroid of its corners, around which its shape is told: a distorted hole's sphere centre
+//! lies off it, towards its longest edges.
 
 use cgmath::{EuclideanSpace, InnerSpace, Matrix, Matrix3, Point3, SquareMatrix, Vector3};
 
@@ -39,13 +41,30 @@ const ON: f64 = 1.0e-3;
 /// An empty hole among the corner atoms.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Void {
-    /// Its centre (fractional, in `[0, 1)`).
+    /// Its centre, the centroid of its corners (fractional, in `[0, 1)`).
     pub centre: Point3<f64>,
     /// The distance (Å) from its centre to its farthest corner.
     pub radius: f64,
     /// Its corners: each the index of its corner site and the lattice translation (in cells along
     /// a, b and c) from that site to it.
     pub corners: Vec<(usize, [i32; 3])>,
+}
+
+impl Void {
+    /// Its corners as vectors (Å) from its centre, their sites at `corners` (fractional, in
+    /// `[0, 1)` of `cell`, by the indices [`Self::corners`] names). Empty for a cell without
+    /// volume.
+    pub fn corner_offsets(&self, cell: &Cell, corners: &[Point3<f64>]) -> Vec<Vector3<f64>> {
+        let Some(lattice) = lattice(cell) else {
+            return Vec::new();
+        };
+        self.corners
+            .iter()
+            .map(|&(site, translation)| {
+                lattice * (corners[site] + Vector3::from(translation.map(f64::from)) - self.centre)
+            })
+            .collect()
+    }
 }
 
 /// The empty holes among the atoms at `corners` (fractional, in `[0, 1)` of `cell`), each once,
@@ -193,25 +212,35 @@ fn voids_among(cell: &Cell, corners: &[Point3<f64>], others: &[Point3<f64>]) -> 
                     lattice * (corners[site].to_vec() + Vector3::from(translation.map(f64::from)))
                 })
                 .collect();
-            let centre = lattice * sphere.centre.to_vec();
-            let radius = corner_positions
-                .iter()
-                .map(|corner| (corner - centre).magnitude())
-                .fold(0.0, f64::max);
-            if radius > MAX_RADIUS_RATIO * shortest_edge(&corner_positions) {
+            let farthest = |from: Vector3<f64>| {
+                corner_positions
+                    .iter()
+                    .map(|corner| (corner - from).magnitude())
+                    .fold(0.0, f64::max)
+            };
+            let sphere_centre = lattice * sphere.centre.to_vec();
+            if farthest(sphere_centre) > MAX_RADIUS_RATIO * shortest_edge(&corner_positions) {
                 return None;
             }
             let faces = hull_faces(&corner_positions);
-            if !inside(&faces, centre) {
+            if !inside(&faces, sphere_centre) {
                 return None;
             }
+
+            let centroid =
+                corner_positions.iter().sum::<Vector3<f64>>() / corner_positions.len() as f64;
+            let radius = farthest(centroid);
             let occupied = other_grid
-                .within(centre, radius)
+                .within(centroid, radius)
                 .any(|other| inside(&faces, other_positions[other]));
-            (!occupied).then_some(Void {
-                centre: sphere.centre,
+            if occupied {
+                return None;
+            }
+            let hole = Sphere::centred_in_cell(&inverse, centroid, radius, sphere.corners);
+            Some(Void {
+                centre: hole.centre,
                 radius,
-                corners: sphere.corners,
+                corners: hole.corners,
             })
         })
         .collect()
@@ -453,7 +482,8 @@ mod tests {
     }
 
     /// Writes for each CIF in the file `$VOIDS_SAMPLE` (one path per line) a row of `$VOIDS_OUT`:
-    /// its cell atoms, its anions (the corners) and the time (ms) finding the empty holes among
+    /// its cell atoms, its anions (the corners, charges guessed where the CIF states none) and
+    /// the time (ms) finding the empty holes among
     /// them took, and per hole its number of corners, its shape (`-` for none known) and its
     /// radius over its shortest edge and the distance from its centre to its nearest face over its
     /// radius.
@@ -481,6 +511,7 @@ mod tests {
                 writeln!(out, "{path},,,,unreadable").unwrap();
                 continue;
             };
+            let phase = crate::oxidation::with_guessed_oxidation_states(&phase).into_owned();
             let atoms = cell_atoms(&phase);
             let (corners, others): (Vec<_>, Vec<_>) = atoms.iter().partition(|atom| {
                 Charge::of(&phase.atoms[atom.site].type_) == Some(Charge::Negative)
@@ -494,21 +525,10 @@ mod tests {
             let voids = empty_voids(&phase.cell, &corner_points, &other_points);
             let ms = start.elapsed().as_secs_f64() * 1000.0;
 
-            let lattice = lattice(&phase.cell).unwrap();
             let holes: Vec<String> = voids
                 .iter()
                 .map(|void| {
-                    let centre = lattice * void.centre.to_vec();
-                    let offsets: Vec<Vector3<f64>> = void
-                        .corners
-                        .iter()
-                        .map(|&(site, translation)| {
-                            lattice
-                                * (corner_points[site].to_vec()
-                                    + Vector3::from(translation.map(f64::from)))
-                                - centre
-                        })
-                        .collect();
+                    let offsets = void.corner_offsets(&phase.cell, &corner_points);
                     let shape = classify(
                         &offsets
                             .iter()
@@ -656,15 +676,13 @@ mod tests {
 
     #[test]
     fn a_holes_corners_lie_around_its_centre() {
-        let voids = empty_voids(&cubic(5.41), &points(&FCC), &[]);
-        let lattice = lattice(&cubic(5.41)).unwrap();
-
-        for void in voids {
-            let centre = lattice * void.centre.to_vec();
-            for (site, translation) in void.corners {
-                let corner = lattice
-                    * (Vector3::from(FCC[site]) + Vector3::from(translation.map(f64::from)));
-                assert!(((corner - centre).magnitude() - void.radius).abs() < 1.0e-6);
+        let fcc = points(&FCC);
+        for void in empty_voids(&cubic(5.41), &fcc, &[]) {
+            for offset in void.corner_offsets(&cubic(5.41), &fcc) {
+                assert!(
+                    (offset.magnitude() - void.radius).abs() < 1.0e-6,
+                    "{void:?}"
+                );
             }
         }
     }
