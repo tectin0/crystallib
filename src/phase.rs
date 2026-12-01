@@ -11,4 +11,10 @@ pub struct Phase {
     pub cell: Cell,
     /// The atoms, one per site of the asymmetric unit.
     pub atoms: Atoms,
+    /// What a formula unit holds as stated (`_chemical_formula_sum`), which may include atoms
+    /// no site places (hydrogens a structure determined by X-rays leaves out): each element
+    /// (deuterium and tritium as hydrogen) with its count. Empty where none is stated.
+    pub formula: Vec<(String, f64)>,
+    /// How many formula units the cell holds (`_cell_formula_units_Z`), where stated.
+    pub formula_units: Option<f64>,
 }

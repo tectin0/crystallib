@@ -189,6 +189,7 @@ mod tests {
         Phase {
             cell,
             atoms: Atoms(atoms),
+            ..Default::default()
         }
     }
 
@@ -252,6 +253,7 @@ mod tests {
                 site("O1", [0.5, 0.5, 0.5], 1.0),
                 site("Na1", [0.25, 0.25, 0.25], 0.5),
             ]),
+            ..Default::default()
         };
 
         let atoms = cell_atoms(&phase);

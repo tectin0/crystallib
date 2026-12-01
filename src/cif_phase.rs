@@ -4,6 +4,7 @@
 //! (`_symmetry_Int_Tables_number`) or one written the DDLm way (`_atom_site.label`) is read like
 //! the current one.
 
+use crate::elements::element_of;
 use crate::type_symbol::{Charge, split, with_state};
 use crate::{
     AdpType, Atom, Atoms, Cell, IntoSpaceGroupNumber, IntoSpaceGroupSymbol, Measured, Phase,
@@ -34,12 +35,44 @@ pub fn try_phase_from_cif_bytes(bytes: &[u8]) -> Option<(String, Phase)> {
         })
 }
 
-/// The phase `block` describes: its cell, space group and atom sites.
+/// The phase `block` describes: its cell, space group, atom sites and stated formula.
 pub fn phase_of(block: &DataBlock) -> Result<Phase, String> {
     Ok(Phase {
         cell: cell_of(block)?,
         atoms: atoms_of(block)?,
+        formula: formula_of(block),
+        formula_units: value(block, "_cell_formula_units_Z")
+            .and_then(measured)
+            .map(|units| units.value),
     })
+}
+
+/// The elements and counts of `block`'s `_chemical_formula_sum` (`'H2 Mg1 O5 S1'`, a count
+/// left out being 1); none where it states none or one this can't read.
+fn formula_of(block: &DataBlock) -> Vec<(String, f64)> {
+    let Some(text) = value(block, "_chemical_formula_sum").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+
+    let mut formula = Vec::new();
+    for part in text.split_whitespace() {
+        let letters = part
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(part.len());
+        let (symbol, count) = part.split_at(letters);
+        let count = match count {
+            "" => 1.0,
+            count => match count.parse() {
+                Ok(count) => count,
+                Err(_) => return Vec::new(),
+            },
+        };
+        if symbol.is_empty() {
+            return Vec::new();
+        }
+        formula.push((element_of(symbol), count));
+    }
+    formula
 }
 
 fn cell_of(block: &DataBlock) -> Result<Cell, String> {
@@ -322,6 +355,37 @@ _cell_volume 64
         try_phase_from_cif_bytes(text.as_bytes())
             .expect("the CIF describes a phase")
             .1
+    }
+
+    #[test]
+    fn the_stated_formula_and_formula_units_are_read_with_deuterium_as_hydrogen() {
+        let sites = "_space_group_IT_number 1
+loop_
+_atom_site_label
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+Ca1 0 0 0
+";
+        let stated = phase(&format!(
+            "{SITES}_chemical_formula_sum 'Ca D4 O6 S'\n_cell_formula_units_Z 4\n{sites}"
+        ));
+        assert_eq!(
+            stated.formula,
+            [
+                ("Ca".to_string(), 1.0),
+                ("H".to_string(), 4.0),
+                ("O".to_string(), 6.0),
+                ("S".to_string(), 1.0)
+            ]
+        );
+        assert_eq!(stated.formula_units, Some(4.0));
+
+        let unreadable = phase(&format!(
+            "{SITES}_chemical_formula_sum 'Ca (H2O)2'\n{sites}"
+        ));
+        assert!(unreadable.formula.is_empty());
+        assert_eq!(unreadable.formula_units, None);
     }
 
     #[test]
