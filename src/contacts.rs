@@ -1,8 +1,8 @@
 //! Interactions between atoms the bond rule doesn't bond: hydrogen bonds and short contacts.
 //!
 //! Both are found geometrically, as Mercury finds them: atoms closer than the sum of their van
-//! der Waals radii (crystallib's `VAN_DER_WAALS_RADII`) that aren't bonded and are more than
-//! [`FEWEST_BONDS_APART`] bonds apart. A hydrogen bond is such a contact from a hydrogen bonded
+//! der Waals radii (crystallib's `VAN_DER_WAALS_RADII`) plus a tolerance (see [`Tolerances`])
+//! that aren't bonded and are more than [`FEWEST_BONDS_APART`] bonds apart. A hydrogen bond is such a contact from a hydrogen bonded
 //! to a donor to an acceptor, at a donor–H···acceptor angle of at least [`SMALLEST_ANGLE`].
 //! Structures that state no hydrogen positions have no hydrogen bonds.
 //!
@@ -62,6 +62,18 @@ pub enum ContactKind {
     Short,
 }
 
+/// How far past the sum of two atoms' van der Waals radii (Å) each kind of contact reaches, as
+/// Mercury's "sum of vdW radii plus": a positive tolerance takes in contacts just beyond the
+/// radii (molybdenite's S···S between layers, 3.63 Å against 3.60 Å), a negative one keeps only
+/// the closest.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Tolerances {
+    /// For hydrogen bonds, between the hydrogen and its acceptor.
+    pub hydrogen_bond: f32,
+    /// For short contacts.
+    pub short: f32,
+}
+
 /// Two atoms in contact.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Contact {
@@ -73,9 +85,10 @@ pub struct Contact {
     pub kind: ContactKind,
 }
 
-/// The contacts between the first `inner` of the atoms at `positions` (Cartesian, Å) whose
-/// `bonds` (index pairs with their lengths, each listed once) the bond rule found in any of their
-/// configurations (see [`crate::bonding::BondRule::bonds_of_any_configuration`]). The atoms past
+/// The contacts within `tolerances` between the first `inner` of the atoms at `positions`
+/// (Cartesian, Å) whose `bonds` (index pairs with their lengths, each listed once) the bond rule
+/// found in any of their configurations (see
+/// [`crate::bonding::BondRule::bonds_of_any_configuration`]). The atoms past
 /// `inner` only join others into fragments and count towards how many bonds apart they are, so
 /// that atoms joined through atoms past them aren't taken for separate fragments; they should
 /// surround the first `inner` by at least one cell.
@@ -84,6 +97,7 @@ pub fn contacts(
     atoms: &[BondAtom],
     bonds: &[(usize, usize, f32)],
     inner: usize,
+    tolerances: Tolerances,
 ) -> Vec<Contact> {
     let elements: Vec<String> = atoms
         .iter()
@@ -106,14 +120,14 @@ pub fn contacts(
     };
     let largest = radii.iter().copied().fold(0.0, f32::max);
     let inner = inner.min(positions.len());
-    let touching = |i: usize, j: usize, distance: f32| {
-        distance < radii[i] + radii[j]
+    let touching = |i: usize, j: usize, distance: f32, tolerance: f32| {
+        distance < radii[i] + radii[j] + tolerance
             && crate::occupancy::together(atoms[i].place_occupancy, atoms[j].place_occupancy)
     };
     let close: Vec<(usize, usize, f32)> =
-        crate::geometry::pairs_within(&positions[..inner], 2.0 * largest)
+        crate::geometry::pairs_within(&positions[..inner], 2.0 * largest + tolerances.short)
             .into_iter()
-            .filter(|&(i, j, distance)| touching(i, j, distance))
+            .filter(|&(i, j, distance)| touching(i, j, distance, tolerances.short))
             .collect();
 
     // Hydrogen bonds first, among all the atoms given: they join their atoms as bonds do, so that
@@ -123,11 +137,13 @@ pub fn contacts(
         .iter()
         .map(|(element, _)| *VAN_DER_WAALS_RADII.get(element))
         .fold(0.0, f32::max);
-    let hydrogen_reach = *VAN_DER_WAALS_RADII.get("H") + largest_acceptor;
+    let hydrogen_reach =
+        *VAN_DER_WAALS_RADII.get("H") + largest_acceptor + tolerances.hydrogen_bond;
     let candidates = crate::geometry::pairs_within(positions, hydrogen_reach)
         .into_iter()
         .filter(|&(i, j, distance)| {
-            (elements[i] == "H" || elements[j] == "H") && touching(i, j, distance)
+            (elements[i] == "H" || elements[j] == "H")
+                && touching(i, j, distance, tolerances.hydrogen_bond)
         });
 
     let mut found = Vec::new();
@@ -255,7 +271,13 @@ mod tests {
         let atoms = atoms(&["O2-", "H1+", "O2-", "H1+", "H1+"]);
         let bonds = [(0, 1, 0.97), (2, 3, 0.94), (2, 4, 0.94)];
 
-        let found = contacts(&positions, &atoms, &bonds, positions.len());
+        let found = contacts(
+            &positions,
+            &atoms,
+            &bonds,
+            positions.len(),
+            Tolerances::default(),
+        );
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].kind, ContactKind::HydrogenBond);
         assert_eq!(found[0].atoms, (1, 2), "the hydrogen first");
@@ -273,7 +295,13 @@ mod tests {
         let atoms = atoms(&["O2-", "H1+", "O2-"]);
         let bonds = [(0, 1, 0.97)];
 
-        let found = contacts(&positions, &atoms, &bonds, positions.len());
+        let found = contacts(
+            &positions,
+            &atoms,
+            &bonds,
+            positions.len(),
+            Tolerances::default(),
+        );
         assert!(
             found
                 .iter()
@@ -289,7 +317,16 @@ mod tests {
         let positions = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0]];
         let atoms = atoms(&["Ti4+", "O2-", "O2-"]);
         let bonds = [(0, 1, 2.0), (0, 2, 2.0)];
-        assert!(contacts(&positions, &atoms, &bonds, positions.len()).is_empty());
+        assert!(
+            contacts(
+                &positions,
+                &atoms,
+                &bonds,
+                positions.len(),
+                Tolerances::default()
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -305,7 +342,14 @@ mod tests {
                     ..BondAtom::from("C")
                 })
                 .collect();
-            contacts(&positions, &atoms, &[], positions.len()).len()
+            contacts(
+                &positions,
+                &atoms,
+                &[],
+                positions.len(),
+                Tolerances::default(),
+            )
+            .len()
         };
 
         assert_eq!(found([1.0, 1.0]), 1);
@@ -323,11 +367,17 @@ mod tests {
         symbols: &[&'static str],
         bonds: &[(usize, usize, f32)],
     ) -> Vec<(usize, usize)> {
-        contacts(positions, &atoms(symbols), bonds, positions.len())
-            .into_iter()
-            .filter(|contact| contact.kind == ContactKind::HydrogenBond)
-            .map(|contact| contact.atoms)
-            .collect()
+        contacts(
+            positions,
+            &atoms(symbols),
+            bonds,
+            positions.len(),
+            Tolerances::default(),
+        )
+        .into_iter()
+        .filter(|contact| contact.kind == ContactKind::HydrogenBond)
+        .map(|contact| contact.atoms)
+        .collect()
     }
 
     #[test]
@@ -350,7 +400,13 @@ mod tests {
         let unstated = ["O", "H", "O", "S"];
         assert_eq!(hydrogen_bonds(&positions, &unstated, &bonds), [(1, 2)]);
 
-        let found = contacts(&positions, &atoms(&unstated), &bonds, positions.len());
+        let found = contacts(
+            &positions,
+            &atoms(&unstated),
+            &bonds,
+            positions.len(),
+            Tolerances::default(),
+        );
         assert!(
             found.iter().all(|contact| contact.atoms != (1, 3)),
             "nor a short contact to the sulfur: {found:?}"
@@ -390,9 +446,76 @@ mod tests {
         let atoms = atoms(&["Mo4+", "S2-", "S2-", "Mo4+"]);
         let bonds = [(0, 1, 1.6), (2, 3, 1.6)];
 
-        let found = contacts(&positions, &atoms, &bonds, positions.len());
+        let found = contacts(
+            &positions,
+            &atoms,
+            &bonds,
+            positions.len(),
+            Tolerances::default(),
+        );
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].atoms, (1, 2));
         assert_eq!(found[0].kind, ContactKind::Short);
+    }
+
+    #[test]
+    fn a_tolerance_takes_in_contacts_beyond_the_radii_and_a_negative_one_drops_the_furthest() {
+        // Sulfurs of neighbouring MoS2 layers `apart` (Å), against a sum of 3.60 Å.
+        let atoms = atoms(&["Mo4+", "S2-", "S2-", "Mo4+"]);
+        let bonds = [(0, 1, 1.6), (2, 3, 1.6)];
+        let found = |apart: f32, short| {
+            let positions = [
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.6],
+                [0.0, 0.0, 1.6 + apart],
+                [0.0, 0.0, 3.2 + apart],
+            ];
+            let tolerances = Tolerances {
+                short,
+                ..Tolerances::default()
+            };
+            contacts(&positions, &atoms, &bonds, positions.len(), tolerances)
+                .iter()
+                .map(|contact| contact.atoms)
+                .collect::<Vec<_>>()
+        };
+
+        // Molybdenite's, 3.63 Å apart.
+        assert!(found(3.63, 0.0).is_empty());
+        assert_eq!(found(3.63, 0.1), [(1, 2)]);
+
+        assert_eq!(found(3.5, 0.0), [(1, 2)]);
+        assert!(found(3.5, -0.2).is_empty());
+    }
+
+    #[test]
+    fn a_hydrogen_bond_reaches_as_far_as_its_own_tolerance() {
+        // O–H···O in a line, H···O 2.85 Å against a sum of 2.80 Å.
+        let positions = [[0.0, 0.0, 0.0], [0.97, 0.0, 0.0], [3.82, 0.0, 0.0]];
+        let atoms = atoms(&["O2-", "H1+", "O2-"]);
+        let bonds = [(0, 1, 0.97)];
+        let kinds = |tolerances| {
+            contacts(&positions, &atoms, &bonds, positions.len(), tolerances)
+                .iter()
+                .map(|contact| contact.kind)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(kinds(Tolerances::default()).is_empty());
+        assert_eq!(
+            kinds(Tolerances {
+                hydrogen_bond: 0.1,
+                short: 0.0,
+            }),
+            [ContactKind::HydrogenBond]
+        );
+        assert_eq!(
+            kinds(Tolerances {
+                hydrogen_bond: 0.0,
+                short: 0.1,
+            }),
+            [ContactKind::Short],
+            "within the short contacts' reach only, it is one of them"
+        );
     }
 }
