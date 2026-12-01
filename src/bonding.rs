@@ -1,9 +1,10 @@
 //! Whether two atoms are bonded ([`BondRule`]), and what decided it ([`BondRule::decide`]).
 //!
 //! A pair is decided in this order:
-//! 1. Two ions whose [charges](Charge) have the same sign aren't bonded, unless they are of one
-//!    element and [`BondRule::like_charges_of_one_element`] allows it. The charges are the ones
-//!    the type symbols name: stated by the CIF, or guessed by
+//! 1. Two ions whose [charges](Charge) have the same sign aren't bonded, unless those charges are
+//!    no ionic ones ([`like_charges_bond`]: borane B–B, carborane B–C, Zintl Sn–Sn, C–H) or
+//!    they are of one element and [`BondRule::like_charges_of_one_element`] allows it. The
+//!    charges are the ones the type symbols name: stated by the CIF, or guessed by
 //!    [`crate::oxidation::with_guessed_oxidation_states`].
 //! 2. Two [metals](crate::elements::is_metal) aren't bonded unless both have valence left for it
 //!    ([`BondAtom::bonds_to_metals`], from [`crate::oxidation::site_chemistry`]).
@@ -24,7 +25,9 @@ use std::collections::HashMap;
 use cgmath::Point3;
 
 use crate::Cell;
-use crate::elements::{anion_state, bonds_covalently, element_of, is_anion_former, is_metal};
+use crate::elements::{
+    anion_state, bonds_covalently, element_of, is_anion_former, is_metal, like_charges_bond,
+};
 use crate::geometry::{copies_in_reach, pairs_within};
 use crate::molecules::PeriodicBond;
 use crate::type_symbol::Charge;
@@ -320,8 +323,9 @@ impl std::fmt::Display for BondDecision {
 /// Decides whether two atoms are bonded, by their type symbols (`Fe3+`, `O2-`, `Na`), whether
 /// they have valence left for bonds to metals, their sites' occupancies and their distance.
 ///
-/// Two ions whose type symbols name the same charge sign aren't bonded, unless they are of one
-/// element and `like_charges_of_one_element` allows it (the O–O of a peroxide, the S–S of pyrite).
+/// Two ions whose type symbols name the same charge sign aren't bonded, unless those charges are
+/// no ionic ones (see [`like_charges_bond`]) or they are of one element and
+/// `like_charges_of_one_element` allows it (the O–O of a peroxide, the S–S of pyrite).
 /// Two metals aren't bonded unless both have valence left for it (see
 /// [`BondAtom::bonds_to_metals`]). Two atoms of different configurations of a disordered part
 /// aren't bonded (see [`crate::disorder::apart`]): the orientations of a molecule disordered
@@ -352,6 +356,13 @@ impl BondRule {
     /// How much longer than the sum of their covalent radii two atoms of a pair that is neither a
     /// cation–anion nor a metal–metal pair (and the table doesn't list) may be apart to be bonded.
     pub const COVALENT_FACTOR: f32 = 1.15;
+
+    /// How much longer than the sum of their covalent radii a boron and a hydrogen may be apart to
+    /// be bonded, instead of [`Self::COVALENT_FACTOR`]: a hydrogen bridging two borons (B–H–B in
+    /// boranes) lies up to 1.45 Å from each, past the 1.32 Å that factor gives. Up to 1.55 Å this
+    /// bonds; in the COD's B–H distances none lie between 1.48 Å and 1.74 Å, where the hydrogens
+    /// on a boron's neighbours start.
+    pub const BRIDGING_HYDROGEN_FACTOR: f32 = 1.35;
 
     /// How much longer than the sum of their metallic radii two metal atoms may be apart to be
     /// bonded. Every elemental metal gets its nearest shell (bcc 8, fcc and hcp 12) and no more:
@@ -392,7 +403,8 @@ impl BondRule {
     /// gives (crystallib's `BOND_VALENCE`). Two [metals](is_metal) are bonded up to
     /// [`Self::METALLIC_FACTOR`] times the sum of their metallic radii. Any other pair (C–C, C–H,
     /// O–H, Sn–Sn, a metal and a non-metal that aren't a cation–anion pair) is bonded up to
-    /// [`Self::COVALENT_FACTOR`] times the sum of their covalent radii.
+    /// [`Self::COVALENT_FACTOR`] times the sum of their covalent radii, B–H up to
+    /// [`Self::BRIDGING_HYDROGEN_FACTOR`] times.
     pub fn default_limit(a: &str, b: &str) -> f32 {
         Self::default_kind_and_limit(a, b).1
     }
@@ -409,7 +421,12 @@ impl BondRule {
             (LimitKind::Metallic, limit)
         } else {
             let radii = COVALENT_RADII.get(a) + COVALENT_RADII.get(b);
-            (LimitKind::Covalent, radii * Self::COVALENT_FACTOR)
+            let factor = if matches!((a, b), ("B", "H") | ("H", "B")) {
+                Self::BRIDGING_HYDROGEN_FACTOR
+            } else {
+                Self::COVALENT_FACTOR
+            };
+            (LimitKind::Covalent, radii * factor)
         }
     }
 
@@ -588,10 +605,10 @@ impl BondRule {
 
     /// What keeps atoms `a` and `b`, of the elements `element_a` and `element_b` and with
     /// `charges`, from being bonded whatever their distance, if anything: charges of the same
-    /// sign (unless they are of one element and `like_charges_of_one_element` allows it), two
-    /// metals of which one has no valence left to bond to metals (see
-    /// [`BondAtom::bonds_to_metals`]), or atoms never present together (see
-    /// [`crate::disorder::apart`]).
+    /// sign (unless they are no ionic ones, see [`like_charges_bond`], or the atoms are of one
+    /// element and `like_charges_of_one_element` allows it), two metals of which one has no
+    /// valence left to bond to metals (see [`BondAtom::bonds_to_metals`]), or atoms never present
+    /// together (see [`crate::disorder::apart`]).
     fn apart(
         &self,
         element_a: &str,
@@ -599,10 +616,10 @@ impl BondRule {
         charges: (Option<Charge>, Option<Charge>),
         (a, b): (BondAtom, BondAtom),
     ) -> Option<BondDecision> {
-        let one_element = element_a == element_b;
-        if charges.0.is_some()
-            && charges.0 == charges.1
-            && !(self.like_charges_of_one_element && one_element)
+        if let (Some(charge), Some(other)) = charges
+            && charge == other
+            && !(self.like_charges_of_one_element && element_a == element_b)
+            && !like_charges_bond(element_a, element_b, charge)
         {
             return Some(BondDecision::LikeCharges);
         }
@@ -956,6 +973,48 @@ mod tests {
             !rule.are_bonded("Na1+", "Fe3+", 2.9),
             "only within one element"
         );
+    }
+
+    #[test]
+    fn clusters_and_polyanions_bond_despite_their_like_charges_and_cations_dont() {
+        let rule = BondRule::default();
+
+        // A borane's B–B (ICSD 10192 states B1- throughout), a carborane's B–C (ICSD 304190
+        // states C3+ and B2+), oxalate's C–C, Si₂Se₆'s Si–Si.
+        assert!(rule.are_bonded("B1-", "B1-", 1.78));
+        assert!(rule.are_bonded("B1+", "B1+", 1.78));
+        assert!(rule.are_bonded("B2+", "C3+", 1.72));
+        assert!(rule.are_bonded("C3+", "C3+", 1.56));
+        assert!(rule.are_bonded("Si4+", "Si4+", 2.35));
+        // Zintl polyanions.
+        assert!(rule.are_bonded("Ge4-", "Ge4-", 2.50));
+        assert!(rule.are_bonded("Sn1-", "Sn1-", 2.92));
+
+        // Cations sharing an edge: cassiterite's Sn⁴⁺, a germanate's Ge⁴⁺.
+        assert!(!rule.are_bonded("Sn4+", "Sn4+", 3.19));
+        assert!(!rule.are_bonded("Ge4+", "Ge4+", 2.67));
+        assert!(!rule.are_bonded("H1+", "H1+", 0.6), "hydrogens never");
+        assert!(
+            !rule.are_bonded("Ge4-", "Sn1-", 2.7),
+            "a polyanion only within one element"
+        );
+    }
+
+    #[test]
+    fn a_hydrogen_bonds_to_a_non_metal_whatever_their_charges_and_bridges_two_borons() {
+        let rule = BondRule::default();
+
+        assert!(rule.are_bonded("B3+", "H1+", 1.10));
+        assert!(rule.are_bonded("C1-", "H1-", 1.00));
+        assert!(rule.are_bonded("N3-", "H1-", 0.90));
+        assert!(
+            !rule.are_bonded("K1+", "H1+", 2.60),
+            "a cation and its water's hydrogen"
+        );
+
+        // A hydrogen bridging two borons, and one on a neighbouring boron.
+        assert!(rule.are_bonded("B1-", "H1+", 1.45));
+        assert!(!rule.are_bonded("B1-", "H1+", 1.75));
     }
 
     #[test]

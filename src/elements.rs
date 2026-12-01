@@ -3,6 +3,7 @@
 //! rules treat apart. Each fact is defined here once; the rules that use them live in
 //! [`crate::bonding`] and [`crate::oxidation`].
 
+use crate::type_symbol::Charge;
 use crate::{METALLIC_RADII, OXIDATION_STATES};
 
 /// The letters of `text`, in order: a type symbol's element without its charge (`Fe3+` is `Fe`).
@@ -109,6 +110,34 @@ pub fn is_noble_gas(element: &str) -> bool {
 /// and [`is_carbon_partner`]).
 pub fn bonds_covalently(element: &str) -> bool {
     ["H", "C"].contains(&element)
+}
+
+/// Whether atoms of the elements `a` and `b` whose charges both have the sign `charge` may still
+/// be bonded, their charges being no ionic ones:
+/// - on boron, carbon and silicon every stated charge is formal: boranes' B–B, carboranes' B–C,
+///   oxalate's C³⁺–C³⁺, Si₂Se₆'s Si⁴⁺–Si⁴⁺. Their covalent limits with one another stay short of
+///   any two cations of a borate, carbonate or silicate;
+/// - a negative charge on an element that is neither a metal nor an anion former makes its atoms
+///   a polyanion, bonded to their own kind: Zintl Ge⁴⁻ chains, Sn⁻ and Bi⁻ clusters. A positive
+///   one on germanium, tin, antimony, bismuth or lead is a cation's (Sn⁴⁺ pairs 3.19 Å apart in
+///   cassiterite are no bond);
+/// - a hydrogen's charge decides none of its bonds to a non-metal: its covalent limits with them
+///   are so short that only the atom it is bonded to lies within them, and a covalent
+///   molecule's stated charges give it its partner's sign as often as not (B³⁺–H¹⁺, C¹⁻–H¹⁻,
+///   N³⁻–H¹⁻). A metal cation's covalent limit with H⁺ reaches the hydrogens of its hydroxide
+///   or water (K⁺···H⁺ at 2.6 Å), which stay apart, as do two hydrogens.
+pub fn like_charges_bond(a: &str, b: &str, charge: Charge) -> bool {
+    const FORMAL: [&str; 3] = ["B", "C", "Si"];
+    if FORMAL.contains(&a) && FORMAL.contains(&b) {
+        return true;
+    }
+    if a == b {
+        return charge == Charge::Negative && a != "H" && !is_metal(a) && !is_anion_former(a);
+    }
+    match (a, b) {
+        ("H", other) | (other, "H") => !is_metal(other),
+        _ => false,
+    }
 }
 
 /// Whether hydrogen (also as D and T) nearest to `element` is a cation: H in hydroxides,
